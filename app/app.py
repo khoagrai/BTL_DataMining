@@ -1,10 +1,49 @@
 import os
+import sys
+import warnings
 import joblib
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
 import shap
 import streamlit as st
+
+import numpy.random._pickle as _np_pickle
+import sklearn.compose._column_transformer as _ct_mod
+import sklearn._loss._loss as _sk_loss
+
+from sklearn.model_selection import train_test_split
+from sklearn.preprocessing import RobustScaler, OneHotEncoder
+from sklearn.compose import ColumnTransformer
+from sklearn.pipeline import Pipeline
+from sklearn.impute import SimpleImputer
+from sklearn.linear_model import Ridge, Lasso
+from sklearn.ensemble import GradientBoostingRegressor, StackingRegressor
+from lightgbm import LGBMRegressor
+from sklearn.metrics import mean_squared_error, mean_absolute_error, r2_score, mean_absolute_percentage_error
+
+warnings.filterwarnings("ignore")
+
+# ==============================================================================
+# CẦU NỐI TƯƠNG THÍCH KHI NẠP FILE .PKL TỪ GOOGLE COLAB TRÊN MÁY LOCAL
+# ==============================================================================
+sys.modules.setdefault("numpy._core", np.core)
+sys.modules.setdefault("numpy._core.multiarray", np.core.multiarray)
+sys.modules.setdefault("numpy._core._multiarray_umath", np.core._multiarray_umath)
+sys.modules.setdefault("_loss", _sk_loss)
+
+_orig_bg_ctor = _np_pickle.__bit_generator_ctor
+def _patched_bg_ctor(bit_generator_name="MT19937"):
+    if isinstance(bit_generator_name, type):
+        bit_generator_name = bit_generator_name.__name__
+    return _orig_bg_ctor(bit_generator_name)
+
+_np_pickle.__bit_generator_ctor = _patched_bg_ctor
+
+if not hasattr(_ct_mod, "_RemainderColsList"):
+    class _RemainderColsList(list):
+        pass
+    _ct_mod._RemainderColsList = _RemainderColsList
 
 # ==============================================================================
 # CẤU HÌNH TRANG & GIAO DIỆN
@@ -99,6 +138,151 @@ STYLE_MAP = {
 }
 
 # ==============================================================================
+# HÀM TỰ ĐỘNG ĐỒNG BỘ MÔ HÌNH TỪ DỮ LIỆU NẾU .PKL LỆCH PHIÊN BẢN PYTHON
+# ==============================================================================
+def _preprocess_raw_ames(df):
+    df = df[df["Gr Liv Area"] <= 4000].drop(columns=["Order", "PID"], errors="ignore").copy()
+    none_cols = [
+        "Pool QC", "Misc Feature", "Alley", "Fence", "Fireplace Qu",
+        "Garage Type", "Garage Finish", "Garage Qual", "Garage Cond",
+        "Bsmt Qual", "Bsmt Cond", "Bsmt Exposure", "BsmtFin Type 1", "BsmtFin Type 2",
+        "Mas Vnr Type"
+    ]
+    for col in none_cols:
+        if col in df.columns:
+            df[col] = df[col].fillna("None")
+    zero_cols = [
+        "Garage Yr Blt", "Garage Area", "Garage Cars",
+        "BsmtFin SF 1", "BsmtFin SF 2", "Bsmt Unf SF", "Total Bsmt SF",
+        "Bsmt Full Bath", "Bsmt Half Bath", "Mas Vnr Area"
+    ]
+    for col in zero_cols:
+        if col in df.columns:
+            df[col] = df[col].fillna(0)
+    df["Lot Frontage"] = df.groupby("Neighborhood")["Lot Frontage"].transform(
+        lambda x: x.fillna(x.median())
+    )
+    for col in df.columns:
+        if df[col].isnull().sum() > 0:
+            if df[col].dtype == "object":
+                df[col] = df[col].fillna(df[col].mode()[0])
+            else:
+                df[col] = df[col].fillna(df[col].median())
+
+    df["TotalSF"] = df["Total Bsmt SF"] + df["1st Flr SF"] + df["2nd Flr SF"]
+    df["TotalBath"] = (
+        df["Full Bath"] + 0.5 * df["Half Bath"] +
+        df["Bsmt Full Bath"] + 0.5 * df["Bsmt Half Bath"]
+    )
+    df["HouseAge"] = (df["Yr Sold"] - df["Year Built"]).clip(lower=0)
+    df["RemodAge"] = (df["Yr Sold"] - df["Year Remod/Add"]).clip(lower=0)
+    df["TotalPorchSF"] = (
+        df["Wood Deck SF"] + df["Open Porch SF"] +
+        df["Enclosed Porch"] + df["3Ssn Porch"] + df["Screen Porch"]
+    )
+    df["Qual_x_Area"] = df["Overall Qual"] * df["TotalSF"]
+    df["HasPool"] = (df["Pool Area"] > 0).astype(int)
+    df["HasGarage"] = (df["Garage Area"] > 0).astype(int)
+    df["MS SubClass"] = df["MS SubClass"].astype(str)
+    return df
+
+
+def build_local_compatible_artifact():
+    """Tự động huấn luyện lại & lưu artifact chuẩn phiên bản máy hiện tại từ AmesHousing.csv."""
+    csv_candidates = [
+        "data/raw/AmesHousing.csv",
+        "../data/raw/AmesHousing.csv",
+        "AmesHousing.csv",
+        "notebooks/processed/ames_cleaned.csv"
+    ]
+    csv_path = next((p for p in csv_candidates if os.path.exists(p)), None)
+    if csv_path is None:
+        return None, None
+
+    df = pd.read_csv(csv_path)
+    if "TotalSF" not in df.columns:
+        df = _preprocess_raw_ames(df)
+    else:
+        df["MS SubClass"] = df["MS SubClass"].astype(str)
+
+    X = df.drop(columns=["SalePrice"])
+    y = np.log1p(df["SalePrice"])
+    X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.2, random_state=42)
+
+    num_features = X.select_dtypes(include=[np.number]).columns.tolist()
+    cat_features = X.select_dtypes(include=["object"]).columns.tolist()
+
+    preprocessor = ColumnTransformer(transformers=[
+        ("num", Pipeline([
+            ("imputer", SimpleImputer(strategy="median")),
+            ("scaler", RobustScaler())
+        ]), num_features),
+        ("cat", Pipeline([
+            ("imputer", SimpleImputer(strategy="most_frequent")),
+            ("ohe", OneHotEncoder(handle_unknown="ignore", sparse_output=False))
+        ]), cat_features)
+    ])
+
+    final_stacking = StackingRegressor(
+        estimators=[
+            ("ridge", Ridge(alpha=15.0, random_state=42)),
+            ("lasso", Lasso(alpha=0.0005, max_iter=10000, random_state=42)),
+            ("gbr", GradientBoostingRegressor(n_estimators=300, learning_rate=0.05, max_depth=3, subsample=0.8, random_state=42)),
+            ("lgbm", LGBMRegressor(n_estimators=300, learning_rate=0.05, num_leaves=31, random_state=42, verbose=-1))
+        ],
+        final_estimator=Ridge(alpha=10.0),
+        cv=5,
+        n_jobs=-1
+    )
+
+    final_pipeline = Pipeline([("preprocessor", preprocessor), ("model", final_stacking)])
+    final_pipeline.fit(X_train, y_train)
+
+    y_pred_log = final_pipeline.predict(X_test)
+    y_test_usd = np.expm1(y_test)
+    y_pred_usd = np.expm1(y_pred_log)
+
+    final_rmse = float(np.sqrt(mean_squared_error(y_test_usd, y_pred_usd)))
+    final_mae = float(mean_absolute_error(y_test_usd, y_pred_usd))
+    final_r2 = float(r2_score(y_test_usd, y_pred_usd))
+    final_mape = float(mean_absolute_percentage_error(y_test_usd, y_pred_usd) * 100)
+    residual_std_log = float(np.std(y_test - y_pred_log, ddof=1))
+
+    lgbm_explain_pipe = Pipeline([
+        ("preprocessor", preprocessor),
+        ("model", LGBMRegressor(n_estimators=300, learning_rate=0.05, num_leaves=31, random_state=42, verbose=-1))
+    ])
+    lgbm_explain_pipe.fit(X_train, y_train)
+
+    default_record = {}
+    for col in X_train.columns:
+        if X_train[col].dtype == "object":
+            default_record[col] = X_train[col].mode()[0]
+        else:
+            default_record[col] = float(X_train[col].median())
+
+    artifact = {
+        "pipeline": final_pipeline,
+        "explainer_pipeline": lgbm_explain_pipe,
+        "residual_std_log": residual_std_log,
+        "feature_columns": X_train.columns.tolist(),
+        "default_record": default_record,
+        "neighborhoods": sorted(df["Neighborhood"].unique().tolist()),
+        "metrics": {
+            "RMSE": round(final_rmse, 2),
+            "MAE": round(final_mae, 2),
+            "R2": round(final_r2, 4),
+            "MAPE": round(final_mape, 2)
+        }
+    }
+
+    os.makedirs("models", exist_ok=True)
+    save_path = "models/ames_housing_model.pkl"
+    joblib.dump(artifact, save_path, compress=3)
+    return artifact, f"{save_path} (Auto-synced from {csv_path})"
+
+
+# ==============================================================================
 # HÀM TẢI MÔ HÌNH ĐÃ ĐÓNG GÓI
 # ==============================================================================
 @st.cache_resource
@@ -113,8 +297,13 @@ def load_model_artifact(uploaded_file=None):
     ]
     for path in candidate_paths:
         if os.path.exists(path):
-            return joblib.load(path), path
-    return None, None
+            try:
+                return joblib.load(path), path
+            except Exception:
+                # Nếu .pkl từ Colab khác phiên bản thư viện Cython với máy hiện tại -> tự động đồng bộ lại
+                return build_local_compatible_artifact()
+
+    return build_local_compatible_artifact()
 
 
 def build_input_dataframe(artifact, user_inputs):
@@ -122,10 +311,7 @@ def build_input_dataframe(artifact, user_inputs):
     record = artifact["default_record"].copy()
     record.update(user_inputs)
 
-    # Cập nhật diện tích sinh hoạt trên mặt đất (Gr Liv Area = 1st + 2nd Flr)
     record["Gr Liv Area"] = float(record["1st Flr SF"] + record["2nd Flr SF"])
-
-    # Tính toán lại toàn bộ đặc trưng kỹ thuật (khớp 100% với Notebook 01 & 02)
     record["TotalSF"] = float(record["Total Bsmt SF"] + record["1st Flr SF"] + record["2nd Flr SF"])
     record["TotalBath"] = float(
         record["Full Bath"] + 0.5 * record["Half Bath"] +
@@ -143,7 +329,6 @@ def build_input_dataframe(artifact, user_inputs):
     record["MS SubClass"] = str(record["MS SubClass"])
 
     df_input = pd.DataFrame([record])
-    # Đảm bảo đúng thứ tự cột như lúc huấn luyện
     df_input = df_input[artifact["feature_columns"]]
     return df_input
 
@@ -161,7 +346,6 @@ def render_local_shap_explanation(explainer_pipe, df_input):
     explainer = shap.TreeExplainer(lgbm_model)
     shap_exp = explainer(X_trans_df)
 
-    # Lấy Top 10 đặc trưng có trị tuyệt đối SHAP lớn nhất
     vals = shap_exp.values[0]
     base_val = float(shap_exp.base_values[0])
     top_idx = np.argsort(np.abs(vals))[::-1][:10]
@@ -169,7 +353,6 @@ def render_local_shap_explanation(explainer_pipe, df_input):
     top_features = [clean_names[i] for i in top_idx][::-1]
     top_shap_vals = [vals[i] for i in top_idx][::-1]
 
-    # Quy đổi tác động xấp xỉ sang phần trăm giá trị căn nhà: (exp(shap) - 1) * 100%
     pct_impacts = [(np.expm1(v)) * 100 for v in top_shap_vals]
     colors = ["#16A34A" if v >= 0 else "#DC2626" for v in top_shap_vals]
 
@@ -187,7 +370,6 @@ def render_local_shap_explanation(explainer_pipe, df_input):
         ax.text(x_pos + offset, bar.get_y() + bar.get_height() / 2, f"{pct:+.1f}%",
                 va="center", ha=ha, fontsize=9, fontweight="bold", color="#1F2937")
 
-    # Mở rộng biên trục X để nhãn không bị cắt
     xlim = ax.get_xlim()
     margin = (xlim[1] - xlim[0]) * 0.16
     ax.set_xlim(xlim[0] - margin, xlim[1] + margin)
@@ -211,21 +393,17 @@ st.markdown(
     unsafe_allow_html=True
 )
 
-artifact, model_source = load_model_artifact()
+with st.spinner("Đang nạp và kiểm tra tương thích mô hình..."):
+    artifact, model_source = load_model_artifact()
 
 if artifact is None:
-    st.warning("⚠️ Chưa tìm thấy file mô hình `models/ames_housing_model.pkl` trong thư mục dự án.")
-    st.info(
-        "Vui lòng chạy **Notebook 02 (`02_Modeling_and_SHAP.ipynb`)** trên Google Colab để xuất file "
-        "`models/ames_housing_model.pkl`, sau đó đặt vào thư mục `models/` hoặc tải trực tiếp lên bên dưới:"
-    )
+    st.warning("⚠️ Chưa tìm thấy file mô hình `models/ames_housing_model.pkl` hoặc dữ liệu `data/raw/AmesHousing.csv`.")
     uploaded_pkl = st.file_uploader("Tải lên file ames_housing_model.pkl", type=["pkl"])
     if uploaded_pkl is not None:
         artifact, model_source = load_model_artifact(uploaded_pkl)
     else:
         st.stop()
 
-# Thanh thông tin bên trái (Sidebar)
 with st.sidebar:
     st.header("ℹ️ Thông tin Mô hình")
     st.success(f"Đã nạp mô hình từ:\n`{model_source}`")
@@ -247,16 +425,12 @@ with st.sidebar:
 
 tab_predict, tab_insights = st.tabs(["🔮 Định giá & Giải thích SHAP", "📊 Đánh giá Mô hình & Biểu đồ Báo cáo"])
 
-# ==============================================================================
-# TAB 1: NHẬP THÔNG SỐ & DỰ BÁO GIÁ NHÀ
-# ==============================================================================
 with tab_predict:
     st.subheader("1. Nhập thông số bất động sản cần định giá")
 
     with st.form("valuation_form"):
         col1, col2, col3 = st.columns(3)
 
-        # Cột 1: Vị trí & Loại hình kiến trúc
         with col1:
             st.markdown("##### 📍 Vị trí & Kiến trúc")
             neighborhoods = artifact.get("neighborhoods", list(NEIGHBORHOOD_LABELS.keys()))
@@ -267,54 +441,45 @@ with tab_predict:
                 index=default_nb_idx,
                 format_func=lambda x: NEIGHBORHOOD_LABELS.get(x, x)
             )
-
             bldg_type = st.selectbox(
                 "Loại hình nhà ở (Bldg Type)",
                 options=list(BLDG_MAP.keys()),
                 format_func=lambda x: BLDG_MAP.get(x, x)
             )
-
             house_style = st.selectbox(
                 "Kiểu kết cấu tầng (House Style)",
                 options=list(STYLE_MAP.keys()),
                 index=1,
                 format_func=lambda x: STYLE_MAP.get(x, x)
             )
-
             lot_area = st.number_input("Diện tích khuôn viên đất - Lot Area (sqft)", min_value=1000, max_value=100000, value=9500, step=250)
             year_built = st.slider("Năm xây dựng (Year Built)", min_value=1900, max_value=2010, value=2004)
             year_remod = st.slider("Năm cải tạo gần nhất (Year Remod/Add)", min_value=1950, max_value=2010, value=2006)
 
-        # Cột 2: Chất lượng xây dựng & Hoàn thiện
         with col2:
             st.markdown("##### ⭐ Chất lượng & Nội thất")
             overall_qual = st.slider("Chất lượng tổng thể (Overall Qual: 1 - 10)", min_value=1, max_value=10, value=7)
             overall_cond = st.slider("Tình trạng bảo trì (Overall Cond: 1 - 10)", min_value=1, max_value=10, value=5)
-
             exter_qual = st.selectbox(
                 "Chất lượng vật liệu ngoại thất (Exter Qual)",
                 options=["Ex", "Gd", "TA", "Fa"],
                 index=1,
                 format_func=lambda x: QUAL_MAP.get(x, x)
             )
-
             kitchen_qual = st.selectbox(
                 "Chất lượng nhà bếp (Kitchen Qual)",
                 options=["Ex", "Gd", "TA", "Fa"],
                 index=1,
                 format_func=lambda x: QUAL_MAP.get(x, x)
             )
-
             bsmt_qual = st.selectbox(
                 "Chất lượng tầng hầm (Bsmt Qual)",
                 options=["Ex", "Gd", "TA", "Fa", "None"],
                 index=1,
                 format_func=lambda x: QUAL_MAP.get(x, x)
             )
-
             central_air = st.radio("Hệ thống điều hòa trung tâm (Central Air)", options=["Y", "N"], horizontal=True, index=0)
 
-        # Cột 3: Diện tích các tầng & Tiện ích
         with col3:
             st.markdown("##### 📐 Diện tích & Công năng")
             first_flr_sf = st.number_input("Diện tích sàn tầng 1 - 1st Flr SF (sqft)", min_value=300, max_value=4000, value=1050, step=50)
@@ -336,9 +501,7 @@ with tab_predict:
         submitted = st.form_submit_button("🚀 Định giá Bất động sản Ngay", use_container_width=True, type="primary")
 
     if submitted:
-        # Đảm bảo năm cải tạo >= năm xây dựng
         valid_remod = max(year_built, year_remod)
-
         user_inputs = {
             "Neighborhood": neighborhood,
             "Bldg Type": bldg_type,
@@ -365,7 +528,6 @@ with tab_predict:
 
         df_input = build_input_dataframe(artifact, user_inputs)
 
-        # Dự báo trên thang Log1p và quy đổi về USD
         pred_log = float(artifact["pipeline"].predict(df_input)[0])
         std_log = float(artifact["residual_std_log"])
 
@@ -398,7 +560,6 @@ with tab_predict:
             unsafe_allow_html=True
         )
 
-        # Giải thích cục bộ bằng SHAP
         st.subheader("3. Giải thích Nguyên nhân Định giá (Explainable AI - SHAP)")
         if "explainer_pipeline" in artifact:
             with st.spinner("Đang phân tích đóng góp từng đặc trưng bằng SHAP..."):
@@ -414,9 +575,6 @@ with tab_predict:
         else:
             st.info("File mô hình chưa đính kèm `explainer_pipeline` để vẽ biểu đồ SHAP cục bộ.")
 
-# ==============================================================================
-# TAB 2: HIỆU SUẤT MÔ HÌNH & BIỂU ĐỒ PHÂN TÍCH
-# ==============================================================================
 with tab_insights:
     st.subheader("Tổng quan Hiệu suất Mô hình & Quy trình Khai phá")
     st.markdown("""
@@ -426,7 +584,6 @@ with tab_insights:
     3. **Ước lượng bất định:** Sử dụng phân phối phần dư trên thang đo logarit để tính khoảng tin cậy dự báo **95% Prediction Interval**.
     """)
 
-    # Tự động hiển thị các biểu đồ đã lưu từ Notebook 01 & 02 nếu tồn tại trong repo
     figure_dirs = ["reports/figures", "figures", "../reports/figures", "../notebooks/figures"]
     fig_dir = next((d for d in figure_dirs if os.path.exists(d)), None)
 
