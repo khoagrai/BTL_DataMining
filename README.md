@@ -9,7 +9,7 @@ Nguyễn Đỗ Đăng Khoa- 2311615
 ## 2. Hướng dẫn cài đặt và chạy Demo
 1. Clone repository:
    ```bash
-   git clone [https://github.com/](https://github.com/)<ten-tai-khoan>/CO3029-Real-Estate-Valuation.git
+   git clone https://github.com/khoagrai/BTL_DataMining.git
    cd CO3029-Real-Estate-Valuation
 Cài đặt thư viện:
 
