@@ -14,11 +14,13 @@ Nguyễn Đỗ Đăng Khoa- 2311615
 Cài đặt thư viện:
 
 Bash
+
 pip install -r requirements.txt
 
 Khởi chạy ứng dụng định giá bất động sản:
 
 Bash
+
 streamlit run app/app.py
 
 ## 3. Tóm tắt kết quả mô hình
